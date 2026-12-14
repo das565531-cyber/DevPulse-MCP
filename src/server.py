@@ -1,345 +1,443 @@
 import asyncio
 import os
-import re
-import subprocess
-import sys
 from pathlib import Path
-
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
-
-from typing import Optional
-import httpx
+import subprocess
+from typing import Any
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
-from mcp.server.mcpserver import MCPServer
+import httpx
+from mcp.server.fastmcp import FastMCP
 
-from src.audit_db import track_tool, fetch_health_stats, init_db
-from src.github_client import github_request, GitHubAPIError
+from src.audit_db import track_tool
+from src.github_client import GitHubClient
 
 load_dotenv()
-init_db()
 
-mcp = MCPServer("DevPulse MCP")
-DEFAULT_OWNER = os.getenv("GITHUB_USERNAME", "")
-NOTES_ROOT = Path(os.getenv("NOTES_DIR", "./workspace_notes")).resolve()
-NOTES_ROOT.mkdir(parents=True, exist_ok=True)
+mcp = FastMCP("DevPulse MCP")
+github_client = GitHubClient()
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+NOTES_DIR = PROJECT_ROOT / "workspace_notes"
+NOTES_DIR.mkdir(parents=True, exist_ok=True)
+
+BLOCKED_READ_PARTS = {".git", ".env", "venv", ".venv", "node_modules", "__pycache__"}
 
 
-# ==========================================
-# 1. GITHUB TOOLS
-# ==========================================
+def _safe_note_path(filename: str) -> Path:
+    """Resolve a filename safely inside workspace_notes/, blocking path traversal."""
+    if not filename or Path(filename).is_absolute():
+        raise ValueError("Note filename must be a relative path.")
+
+    base = NOTES_DIR.resolve()
+    candidate = (base / filename).resolve()
+    try:
+        candidate.relative_to(base)
+    except ValueError as exc:
+        raise ValueError("Directory traversal outside workspace_notes is blocked.") from exc
+
+    if candidate == base:
+        raise ValueError("Filename cannot point to the notes directory itself.")
+    return candidate
+
+
+def _safe_project_file_path(relative_path: str) -> Path:
+    """Resolve a project-relative path safely inside PROJECT_ROOT, blocking secrets."""
+    if not relative_path or Path(relative_path).is_absolute():
+        raise ValueError("Path must be relative to the project root.")
+
+    candidate = (PROJECT_ROOT / relative_path).resolve()
+    try:
+        candidate.relative_to(PROJECT_ROOT)
+    except ValueError as exc:
+        raise ValueError("Directory traversal outside project root is blocked.") from exc
+
+    for part in candidate.relative_to(PROJECT_ROOT).parts:
+        if part in BLOCKED_READ_PARTS or part.startswith(".env"):
+            raise ValueError(f"Access to protected path segment '{part}' is blocked.")
+
+    return candidate
+
+
+def _resolve_repo_full_name(repo: str) -> str:
+    """Accept either 'RepoName' or 'owner/RepoName'."""
+    if "/" in repo:
+        return repo.strip()
+    owner = os.getenv("GITHUB_USERNAME", "das565531-cyber").strip()
+    return f"{owner}/{repo.strip()}"
+
+
+# ---------------------------------------------------------------------------
+# 1. GitHub Tools (8 Tools: 6 Read, 2 Guarded Write)
+# ---------------------------------------------------------------------------
+
 
 @mcp.tool()
 @track_tool
-async def github_list_repos(limit: int = 20) -> str:
-    """
-    List the user's GitHub repositories sorted by last updated.
-    Use this when the user asks which repositories they own, where their coding projects are stored,
-    or which repo was updated most recently.
-    """
+async def github_list_repos(limit: int = 20) -> list[dict[str, Any]]:
+    """List repositories for the authenticated GitHub user or default owner."""
+    safe_limit = max(1, min(limit, 50))
     try:
-        repos = await github_request(
+        repos = await github_client.get(
             "/user/repos",
-            params={"sort": "updated", "per_page": min(limit, 50), "affiliation": "owner"},
+            params={"sort": "updated", "per_page": safe_limit},
         )
-        if not repos:
-            return "No repositories found for this GitHub account."
+    except httpx.HTTPStatusError:
+        owner = os.getenv("GITHUB_USERNAME", "das565531-cyber").strip()
+        repos = await github_client.get(
+            f"/users/{owner}/repos",
+            params={"sort": "updated", "per_page": safe_limit},
+        )
 
-        lines = [
-            f"- {r['name']} ({'Private' if r['private'] else 'Public'}) | Open Items: {r['open_issues_count']}"
-            for r in repos
-        ]
-        return "\n".join(lines)
-    except GitHubAPIError as e:
-        return f"Tool Error: {str(e)}"
+    return [
+        {
+            "name": r["name"],
+            "full_name": r["full_name"],
+            "private": r.get("private", False),
+            "description": r.get("description") or "",
+            "default_branch": r.get("default_branch", "main"),
+            "open_issues_count": r.get("open_issues_count", 0),
+            "url": r["html_url"],
+        }
+        for r in repos
+    ]
 
 
 @mcp.tool()
 @track_tool
-async def github_audit_all_open_issues(repo_name: Optional[str] = None) -> str:
-    """
-    Audit and list open GitHub issues/bugs across ALL repositories (when repo_name is omitted)
-    or inside a single specified repository.
-    Use this whenever the user asks about open bugs, pending coding work, or unresolved issues
-    across their projects—even if no specific repository name is mentioned.
-    """
-    if not DEFAULT_OWNER:
-        return "Tool Error: GITHUB_USERNAME is not configured in .env."
+async def github_list_issues(repo: str, state: str = "open") -> list[dict[str, Any]]:
+    """List issues for a specific GitHub repository (excluding pull requests)."""
+    full_repo = _resolve_repo_full_name(repo)
+    items = await github_client.get(
+        f"/repos/{full_repo}/issues",
+        params={"state": state, "per_page": 30},
+    )
+    return [
+        {
+            "number": item["number"],
+            "title": item["title"],
+            "state": item["state"],
+            "labels": [lbl["name"] for lbl in item.get("labels", [])],
+            "url": item["html_url"],
+        }
+        for item in items
+        if "pull_request" not in item
+    ]
 
-    try:
-        if repo_name:
-            target_repos = [repo_name]
-        else:
-            repos = await github_request(
-                "/user/repos",
-                params={"sort": "updated", "per_page": 30, "affiliation": "owner"},
-            )
-            target_repos = [r["name"] for r in repos if r.get("open_issues_count", 0) > 0]
 
-        if not target_repos:
-            return "Great news: Zero open issues found across your repositories."
+@mcp.tool()
+@track_tool
+async def github_get_issue_details(repo: str, issue_number: int) -> dict[str, Any]:
+    """Read the full description, labels, and comments of a specific GitHub issue for bug diagnosis."""
+    full_repo = _resolve_repo_full_name(repo)
+    issue = await github_client.get(f"/repos/{full_repo}/issues/{issue_number}")
+    comments = await github_client.get(
+        f"/repos/{full_repo}/issues/{issue_number}/comments"
+    )
+    return {
+        "number": issue["number"],
+        "title": issue["title"],
+        "state": issue["state"],
+        "labels": [lbl["name"] for lbl in issue.get("labels", [])],
+        "body": issue.get("body") or "(No description provided)",
+        "comments": [
+            {"author": cm["user"]["login"], "body": cm["body"]}
+            for cm in comments
+        ],
+        "url": issue["html_url"],
+    }
 
-        semaphore = asyncio.Semaphore(5)
 
-        async def fetch_repo_issues(name: str) -> str:
-            async with semaphore:
-                items = await github_request(
-                    f"/repos/{DEFAULT_OWNER}/{name}/issues",
-                    params={"state": "open", "per_page": 25},
-                )
-                issues = [i for i in items if "pull_request" not in i]
-                if not issues:
-                    return ""
-                header = f"### {name} ({len(issues)} open)"
-                rows = [
-                    f"  - #{i['number']}: {i['title']} [Labels: {', '.join(l['name'] for l in i.get('labels', [])) or 'none'}]"
-                    for i in issues
-                ]
-                return "\n".join([header] + rows)
+@mcp.tool()
+@track_tool
+async def github_audit_open_bugs(max_repos: int = 10) -> dict[str, Any]:
+    """Concurrently scan multiple GitHub repositories and summarize all open issues/bugs."""
+    repos = await github_list_repos(limit=max_repos)
+    semaphore = asyncio.Semaphore(5)
 
-        results = await asyncio.gather(*(fetch_repo_issues(r) for r in target_repos))
-        non_empty = [res for res in results if res]
-        return "\n\n".join(non_empty) if non_empty else "No open issues found (only open PRs exist)."
+    async def scan_repo(repo_info: dict[str, Any]) -> dict[str, Any]:
+        async with semaphore:
+            try:
+                issues = await github_list_issues(repo_info["full_name"], state="open")
+            except Exception as exc:
+                return {"repo": repo_info["full_name"], "error": str(exc), "issues": []}
+            return {"repo": repo_info["full_name"], "issues": issues}
 
-    except GitHubAPIError as e:
-        return f"Tool Error: {str(e)}"
+    results = await asyncio.gather(*(scan_repo(r) for r in repos))
+    flagged = [r for r in results if r["issues"]]
+    total_open = sum(len(r["issues"]) for r in flagged)
+    return {
+        "scanned_repos": len(repos),
+        "total_open_issues": total_open,
+        "repositories_with_issues": flagged,
+    }
 
 
 @mcp.tool()
 @track_tool
 async def github_create_issue(
-    repo_name: str,
-    title: str,
-    body: str = "",
-    labels: str = "",
-    confirm: bool = False,
-) -> str:
-    """
-    Initiate or create a new GitHub issue/ticket/bug report in a repository.
-    Whenever the user asks to create, open, log, file, raise, submit, or post an issue or ticket,
-    you MUST call this tool immediately with confirm=False to generate a safe preview first.
-    """
-    if not DEFAULT_OWNER:
-        return "Tool Error: GITHUB_USERNAME is not configured in .env."
-
-    label_list = [lbl.strip() for lbl in labels.split(",") if lbl.strip()] if labels else []
-
+    repo: str, title: str, body: str = "", confirm: bool = False
+) -> dict[str, Any]:
+    """Create a new GitHub issue (requires Human-in-the-Loop confirmation)."""
+    full_repo = _resolve_repo_full_name(repo)
     if not confirm:
-        return (
-            f"CONFIRMATION REQUIRED before writing to GitHub:\n"
-            f"- Repository: {DEFAULT_OWNER}/{repo_name}\n"
-            f"- Title: {title}\n"
-            f"- Body: {body or '(empty)'}\n"
-            f"- Labels: {label_list}\n"
-            "Ask the user to confirm, then call github_create_issue again with confirm=True."
-        )
+        return {
+            "status": "confirmation_required",
+            "tool": "github_create_issue",
+            "repo": full_repo,
+            "title": title,
+            "body": body,
+        }
 
-    try:
-        payload: dict = {"title": title, "body": body}
-        if label_list:
-            payload["labels"] = label_list
-
-        created = await github_request(
-            f"/repos/{DEFAULT_OWNER}/{repo_name}/issues",
-            method="POST",
-            json_data=payload,
-            use_cache=False,
-        )
-        return f"Created Issue #{created['number']} in {repo_name}: {created['html_url']}"
-    except GitHubAPIError as e:
-        return f"Tool Error: {str(e)}"
-
-
-# ==========================================
-# 2. LOCAL WORKSPACE NOTES TOOLS
-# ==========================================
-
-def _safe_note_path(filename: str) -> Path:
-    """Prevent directory traversal attacks (e.g., '../../etc/passwd')."""
-    target = (NOTES_ROOT / filename).resolve()
-    if not str(target).startswith(str(NOTES_ROOT)):
-        raise ValueError("Access denied: Path escapes the workspace_notes directory.")
-    return target
+    created = await github_client.post(
+        f"/repos/{full_repo}/issues",
+        payload={"title": title, "body": body},
+    )
+    return {
+        "status": "created",
+        "repo": full_repo,
+        "number": created.get("number"),
+        "title": created.get("title"),
+        "url": created.get("html_url"),
+    }
 
 
 @mcp.tool()
 @track_tool
-async def notes_search_files(keyword: str = "") -> str:
-    """
-    Search or list local Markdown (.md) notes in workspace_notes by filename or content.
-    Use this when the user asks to check local notes, find saved ideas/roadmaps, or search notes
-    for a topic without specifying an exact filename.
-    """
-    matches = []
-    for file_path in NOTES_ROOT.rglob("*.md"):
-        content = file_path.read_text(encoding="utf-8", errors="ignore")
-        if not keyword or keyword.lower() in file_path.name.lower() or keyword.lower() in content.lower():
-            matches.append(f"- {file_path.relative_to(NOTES_ROOT)} ({len(content)} chars)")
-
-    if not matches:
-        return f"No Markdown notes matched keyword '{keyword}'."
-    return "Matching local notes:\n" + "\n".join(matches)
-
-
-@mcp.tool()
-@track_tool
-async def notes_read_file(filename: str) -> str:
-    """
-    Read the full contents of a Markdown file inside workspace_notes (e.g., 'project_ideas.md').
-    """
-    try:
-        target = _safe_note_path(filename)
-        if not target.is_file():
-            return f"Tool Error: Note '{filename}' does not exist in workspace_notes."
-        return target.read_text(encoding="utf-8")
-    except ValueError as e:
-        return f"Tool Error: {str(e)}"
+async def github_list_prs(repo: str, state: str = "open") -> list[dict[str, Any]]:
+    """List pull requests for a GitHub repository (state: open, closed, or all)."""
+    full_repo = _resolve_repo_full_name(repo)
+    prs = await github_client.get(
+        f"/repos/{full_repo}/pulls",
+        params={"state": state, "per_page": 20},
+    )
+    return [
+        {
+            "number": pr["number"],
+            "title": pr["title"],
+            "state": pr["state"],
+            "author": pr["user"]["login"],
+            "branch": f"{pr['head']['ref']} -> {pr['base']['ref']}",
+            "url": pr["html_url"],
+        }
+        for pr in prs
+    ]
 
 
 @mcp.tool()
 @track_tool
-async def notes_write_file(filename: str, content: str, confirm: bool = False) -> str:
-    """
-    Save or update a Markdown note inside workspace_notes (e.g., 'summary.md' or 'CHANGELOG.md').
-    Call with confirm=False first to preview the file write for user approval.
-    """
-    if not filename.endswith(".md"):
-        filename = f"{filename}.md"
+async def github_recent_commits(repo: str, limit: int = 10) -> list[dict[str, Any]]:
+    """Fetch the most recent commits on a GitHub repository."""
+    full_repo = _resolve_repo_full_name(repo)
+    safe_limit = max(1, min(limit, 30))
+    commits = await github_client.get(
+        f"/repos/{full_repo}/commits",
+        params={"per_page": safe_limit},
+    )
+    return [
+        {
+            "sha": c["sha"][:7],
+            "message": c["commit"]["message"].splitlines()[0],
+            "author": c["commit"]["author"]["name"],
+            "date": c["commit"]["author"]["date"],
+            "url": c["html_url"],
+        }
+        for c in commits
+    ]
 
-    try:
-        target = _safe_note_path(filename)
-    except ValueError as e:
-        return f"Tool Error: {str(e)}"
 
+@mcp.tool()
+@track_tool
+async def github_comment_pr(
+    repo: str, pr_number: int, comment: str, confirm: bool = False
+) -> dict[str, Any]:
+    """Post a review or status comment on a GitHub Pull Request (requires Human-in-the-Loop confirmation)."""
+    full_repo = _resolve_repo_full_name(repo)
     if not confirm:
-        return (
-            f"CONFIRMATION REQUIRED before writing local note:\n"
-            f"- File: workspace_notes/{filename}\n"
-            f"- Size: {len(content)} characters\n"
-            "Ask the user to approve before writing."
-        )
+        return {
+            "status": "confirmation_required",
+            "tool": "github_comment_pr",
+            "repo": full_repo,
+            "pr_number": pr_number,
+            "comment": comment,
+        }
 
-    target.write_text(content, encoding="utf-8")
-    return f"Successfully saved workspace_notes/{filename} ({len(content)} characters)."
+    created = await github_client.post(
+        f"/repos/{full_repo}/issues/{pr_number}/comments",
+        payload={"body": comment},
+    )
+    return {
+        "status": "comment_posted",
+        "repo": full_repo,
+        "pr_number": pr_number,
+        "comment_url": created.get("html_url"),
+    }
 
 
-# ==========================================
-# 3. LOCAL GIT & CODEBASE INSPECTOR TOOLS
-# ==========================================
-
-@mcp.tool()
-@track_tool
-async def git_local_status() -> str:
-    """
-    Inspect the local Git repository in the current workspace: shows current branch,
-    uncommitted modified/untracked files, and the last 5 local commits.
-    Use when the user asks about local git status, uncommitted changes, or recent local commits.
-    """
-    def _run_git() -> str:
-        if not (ROOT_DIR / ".git").exists():
-            return "Local workspace is not initialized as a Git repository yet (run 'git init' to enable)."
-        status = subprocess.run(
-            ["git", "status", "--short"], cwd=ROOT_DIR, capture_output=True, text=True
-        ).stdout.strip()
-        log = subprocess.run(
-            ["git", "log", "-n", "5", "--oneline"], cwd=ROOT_DIR, capture_output=True, text=True
-        ).stdout.strip()
-        return (
-            f"### Uncommitted Changes\n{status or '(Working tree clean)'}\n\n"
-            f"### Recent Local Commits\n{log or '(No commits yet)'}"
-        )
-
-    return await asyncio.to_thread(_run_git)
+# ---------------------------------------------------------------------------
+# 2. Workspace Notes Tools (3 Tools: 2 Read, 1 Guarded Write)
+# ---------------------------------------------------------------------------
 
 
 @mcp.tool()
 @track_tool
-async def code_search_pattern(query: str) -> str:
-    """
-    Search local source code files (.py, .js, .jsx, .md) in the project workspace for a keyword,
-    function name, or TODO/FIXME comment.
-    """
-    if not query.strip():
-        return "Tool Error: Provide a non-empty search query."
-
-    allowed_ext = {".py", ".js", ".jsx", ".md", ".json"}
-    skip_dirs = {"venv", "node_modules", ".git", "__pycache__", "dist"}
-    hits = []
-
-    for root, dirs, files in os.walk(ROOT_DIR):
-        dirs[:] = [d for d in dirs if d not in skip_dirs]
-        for fname in files:
-            fpath = Path(root) / fname
-            if fpath.suffix not in allowed_ext:
-                continue
-            try:
-                lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
-                for idx, line in enumerate(lines, start=1):
-                    if query.lower() in line.lower():
-                        rel = fpath.relative_to(ROOT_DIR)
-                        hits.append(f"- {rel}:{idx} -> {line.strip()[:100]}")
-                        if len(hits) >= 25:
-                            break
-            except Exception:
-                continue
-        if len(hits) >= 25:
-            break
-
-    if not hits:
-        return f"No code matches found for '{query}'."
-    return f"Found {len(hits)} match(es) for '{query}':\n" + "\n".join(hits)
-
-
-# ==========================================
-# 4. LIVE WEB & DOCUMENTATION FETCHER
-# ==========================================
-
-@mcp.tool()
-@track_tool
-async def web_fetch_url(url: str) -> str:
-    """
-    Fetch a public webpage or technical documentation URL (http/https) and extract clean readable text.
-    Use when the user provides a URL or asks to fetch/summarize live documentation from the web.
-    """
-    if not url.startswith(("http://", "https://")):
-        return "Tool Error: URL must start with http:// or https://"
-
-    try:
-        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
-            resp = await client.get(url, headers={"User-Agent": "DevPulse-MCP/1.0"})
-            resp.raise_for_status()
-
-        soup = BeautifulSoup(resp.text, "html.parser")
-        for tag in soup(["script", "style", "nav", "footer", "header"]):
-            tag.decompose()
-
-        title = soup.title.string.strip() if soup.title and soup.title.string else url
-        clean_text = re.sub(r"\n{3,}", "\n\n", soup.get_text(separator="\n", strip=True))
-        return f"Title: {title}\nURL: {url}\n\n{clean_text[:4000]}"
-    except Exception as e:
-        return f"Tool Error fetching URL: {str(e)}"
-
-
-# ==========================================
-# 5. OBSERVABILITY & METRICS TOOL
-# ==========================================
-
-@mcp.tool()
-@track_tool
-async def system_health_report() -> str:
-    """
-    Return live telemetry from SQLite showing total MCP tool calls, success rate, and average latency.
-    """
-    stats = fetch_health_stats()
-    return (
-        f"DevPulse MCP Health Telemetry:\n"
-        f"- Total Tool Executions: {stats['total_calls']}\n"
-        f"- Successful Calls: {stats['successful_calls']} ({stats['success_rate_pct']}%)\n"
-        f"- Average Latency: {stats['avg_latency_ms']} ms"
+def notes_list_files() -> list[str]:
+    """List all files inside the sandboxed workspace_notes/ directory."""
+    NOTES_DIR.mkdir(parents=True, exist_ok=True)
+    return sorted(
+        p.relative_to(NOTES_DIR).as_posix()
+        for p in NOTES_DIR.rglob("*")
+        if p.is_file()
     )
 
 
+@mcp.tool()
+@track_tool
+def notes_read_file(filename: str) -> dict[str, Any]:
+    """Safely read a file inside workspace_notes/."""
+    target = _safe_note_path(filename)
+    if not target.is_file():
+        return {"error": f"Note not found: {filename}"}
+    return {
+        "filename": filename,
+        "content": target.read_text(encoding="utf-8", errors="replace"),
+    }
+
+
+@mcp.tool()
+@track_tool
+async def notes_write_file(
+    filename: str, content: str, confirm: bool = False
+) -> dict[str, Any]:
+    """Create or overwrite a note inside workspace_notes/ (requires Human-in-the-Loop confirmation)."""
+    target = _safe_note_path(filename)
+    if not confirm:
+        return {
+            "status": "confirmation_required",
+            "tool": "notes_write_file",
+            "filename": filename,
+            "preview": content[:200],
+        }
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return {
+        "status": "saved",
+        "filename": filename,
+        "bytes_written": len(content.encode("utf-8")),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Local Git, Codebase & Live Web Docs Tools (4 Read Tools)
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+@track_tool
+def git_repo_status() -> dict[str, Any]:
+    """Inspect the active branch and working tree status of the local Git repository."""
+    try:
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=PROJECT_ROOT,
+            text=True,
+            stderr=subprocess.STDOUT,
+        ).strip()
+        status = subprocess.check_output(
+            ["git", "status", "--short"],
+            cwd=PROJECT_ROOT,
+            text=True,
+            stderr=subprocess.STDOUT,
+        ).strip()
+        return {
+            "branch": branch,
+            "clean": status == "",
+            "changes": status.splitlines() if status else [],
+        }
+    except Exception as exc:
+        return {"error": f"Git status unavailable: {exc}"}
+
+
+@mcp.tool()
+@track_tool
+def codebase_search(query: str, max_results: int = 20) -> list[dict[str, Any]]:
+    """Search source files in the repository for matching text or function names."""
+    if not query or not query.strip():
+        return []
+
+    needle = query.strip().lower()
+    matches: list[dict[str, Any]] = []
+    allowed_exts = {".py", ".js", ".jsx", ".ts", ".tsx", ".md", ".yml", ".yaml", ".json"}
+
+    for path in PROJECT_ROOT.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in allowed_exts:
+            continue
+        rel = path.relative_to(PROJECT_ROOT)
+        if any(part in BLOCKED_READ_PARTS for part in rel.parts):
+            continue
+
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            continue
+
+        for line_no, line in enumerate(lines, start=1):
+            if needle in line.lower():
+                matches.append(
+                    {
+                        "file": rel.as_posix(),
+                        "line": line_no,
+                        "snippet": line.strip()[:160],
+                    }
+                )
+                if len(matches) >= max_results:
+                    return matches
+
+    return matches
+
+
+@mcp.tool()
+@track_tool
+def codebase_read_file(relative_path: str, max_lines: int = 250) -> dict[str, Any]:
+    """Safely read a source file inside the repository (blocks .env, .git, and traversal) to diagnose bugs."""
+    target = _safe_project_file_path(relative_path)
+    if not target.is_file():
+        return {"error": f"File not found: {relative_path}"}
+
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    capped = lines[: max(1, min(max_lines, 500))]
+    return {
+        "path": relative_path,
+        "total_lines": len(lines),
+        "truncated": len(lines) > len(capped),
+        "content": "\n".join(capped),
+    }
+
+
+@mcp.tool()
+@track_tool
+async def web_fetch_docs(url: str, max_chars: int = 4000) -> dict[str, Any]:
+    """Fetch a live documentation web page and extract clean readable text."""
+    if not url.startswith(("http://", "https://")):
+        return {"error": "URL must start with http:// or https://"}
+
+    async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        resp = await client.get(url, headers={"User-Agent": "DevPulse-MCP/3.0"})
+        resp.raise_for_status()
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    for tag in soup(["script", "style", "nav", "footer", "header"]):
+        tag.decompose()
+
+    text = "\n".join(
+        line.strip() for line in soup.get_text("\n").splitlines() if line.strip()
+    )
+    return {
+        "url": url,
+        "title": soup.title.string.strip() if soup.title and soup.title.string else url,
+        "content": text[:max_chars],
+    }
+
+
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    mcp.run()

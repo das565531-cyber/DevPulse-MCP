@@ -1,7 +1,7 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
-from src.api import WRITE_TOOLS
+from src.api import ALL_TOOLS, WRITE_TOOLS
 from src.github_client import (
     GitHubClient,
     get_active_github_token,
@@ -11,12 +11,15 @@ from src.github_client import (
 from src.server import (
     NOTES_DIR,
     _safe_note_path,
+    _safe_project_file_path,
+    codebase_read_file,
+    github_comment_pr,
     github_create_issue,
     notes_write_file,
 )
 
 
-# 1. Security Test: Directory Traversal Sandbox
+# 1. Security Test: Notes Directory Traversal Sandbox
 def test_safe_note_path_allows_valid_relative_file():
     resolved = _safe_note_path("sprint_plan.md")
     assert resolved.parent == NOTES_DIR.resolve()
@@ -37,7 +40,30 @@ def test_safe_note_path_blocks_traversal(malicious_path: str):
         _safe_note_path(malicious_path)
 
 
-# 2. Safety Gate Test: Human-in-the-Loop Write Confirmation
+# 2. Security Test: Codebase File Reader Secret & Traversal Sandbox
+@pytest.mark.parametrize(
+    "blocked_path",
+    [
+        ".env",
+        ".env.local",
+        "../outside.txt",
+        ".git/config",
+        "venv/pyvenv.cfg",
+        "node_modules/package.json",
+    ],
+)
+def test_codebase_read_file_blocks_secrets_and_traversal(blocked_path: str):
+    with pytest.raises(ValueError):
+        _safe_project_file_path(blocked_path)
+
+
+def test_codebase_read_file_reads_valid_repo_file():
+    res = codebase_read_file("pyproject.toml")
+    assert res["path"] == "pyproject.toml"
+    assert "pytest" in res["content"]
+
+
+# 3. Safety Gate Test: Human-in-the-Loop Write Confirmation (All 3 Write Tools)
 @pytest.mark.asyncio
 async def test_notes_write_requires_confirmation():
     result = await notes_write_file(
@@ -62,14 +88,29 @@ async def test_github_create_issue_requires_confirmation():
     assert result["tool"] == "github_create_issue"
 
 
-# 3. Governance Test: Write Tools Registry Consistency
-def test_write_tools_set_contains_all_mutating_tools():
-    assert "github_create_issue" in WRITE_TOOLS
-    assert "notes_write_file" in WRITE_TOOLS
-    assert "github_list_repos" not in WRITE_TOOLS
+@pytest.mark.asyncio
+async def test_github_comment_pr_requires_confirmation():
+    result = await github_comment_pr(
+        repo="DevPulse-MCP",
+        pr_number=1,
+        comment="LGTM!",
+        confirm=False,
+    )
+    assert result["status"] == "confirmation_required"
+    assert result["tool"] == "github_comment_pr"
 
 
-# 4. Performance Test: 60-Second TTL Cache Hit/Miss Behavior
+# 4. Governance Test: 15 Registered Tools & Write Tools Registry
+def test_tool_registry_and_write_guards():
+    assert len(ALL_TOOLS) == 15
+    assert WRITE_TOOLS == {
+        "github_create_issue",
+        "github_comment_pr",
+        "notes_write_file",
+    }
+
+
+# 5. Performance Test: 60-Second TTL Cache Hit/Miss Behavior
 @pytest.mark.asyncio
 async def test_github_client_ttl_cache_avoids_duplicate_http_calls():
     client = GitHubClient(token="dummy_test_token")
@@ -90,7 +131,7 @@ async def test_github_client_ttl_cache_avoids_duplicate_http_calls():
         assert mock_get.call_count == 1
 
 
-# 5. Multi-User Isolation Test: ContextVar Override & Partitioned Cache
+# 6. Multi-User Isolation Test: ContextVar Override & Cleanup
 def test_contextvar_github_token_override_and_cleanup():
     assert get_active_github_token("server_default_tok") == "server_default_tok"
 
