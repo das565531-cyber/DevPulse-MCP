@@ -1,26 +1,34 @@
+import csv
 import inspect
+import io
 import json
 import os
 from typing import Any
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
-from src.audit_db import get_telemetry_summary, init_db
+from src.audit_db import get_telemetry_logs, get_telemetry_summary, init_db
 from src.github_client import (
     reset_request_github_token,
     set_request_github_token,
 )
 from src.server import (
+    codebase_read_file,
     codebase_search,
     git_repo_status,
     github_audit_open_bugs,
+    github_comment_pr,
     github_create_issue,
+    github_get_issue_details,
     github_list_issues,
+    github_list_prs,
     github_list_repos,
+    github_recent_commits,
     notes_list_files,
     notes_read_file,
     notes_write_file,
@@ -29,7 +37,7 @@ from src.server import (
 
 load_dotenv()
 
-app = FastAPI(title="DevPulse MCP Control Center", version="2.0.0")
+app = FastAPI(title="DevPulse MCP Control Center", version="4.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -51,22 +59,27 @@ async def bind_github_token_middleware(request: Request, call_next):
         reset_request_github_token(reset_handle)
 
 
-# Registry of all MCP tools and which ones mutate external/local state
 ALL_TOOLS = {
     "github_list_repos": github_list_repos,
     "github_list_issues": github_list_issues,
+    "github_get_issue_details": github_get_issue_details,
     "github_audit_open_bugs": github_audit_open_bugs,
     "github_create_issue": github_create_issue,
+    "github_list_prs": github_list_prs,
+    "github_recent_commits": github_recent_commits,
+    "github_comment_pr": github_comment_pr,
     "notes_list_files": notes_list_files,
     "notes_read_file": notes_read_file,
     "notes_write_file": notes_write_file,
     "git_repo_status": git_repo_status,
     "codebase_search": codebase_search,
+    "codebase_read_file": codebase_read_file,
     "web_fetch_docs": web_fetch_docs,
 }
 
 WRITE_TOOLS = {
     "github_create_issue",
+    "github_comment_pr",
     "notes_write_file",
 }
 
@@ -113,6 +126,26 @@ def telemetry():
     return get_telemetry_summary()
 
 
+@app.get("/api/telemetry/export")
+def export_telemetry_csv():
+    """Stream recent MCP execution logs as a downloadable CSV file."""
+    rows = get_telemetry_logs(limit=500)
+    output = io.StringIO()
+    writer = csv.DictWriter(
+        output,
+        fieldnames=["id", "tool_name", "status", "latency_ms", "error_message", "created_at"],
+    )
+    writer.writeheader()
+    writer.writerows(rows)
+    output.seek(0)
+
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=devpulse_telemetry.csv"},
+    )
+
+
 @app.get("/api/evals")
 def eval_results():
     eval_path = os.path.join("evals", "eval_results.json")
@@ -135,7 +168,6 @@ async def chat_endpoint(req: ChatRequest):
 
     client = genai.Client(api_key=api_key)
 
-    # Filter out mutating tools when Read-Only Safe Mode is enabled
     active_tools = [
         fn
         for name, fn in ALL_TOOLS.items()
@@ -143,11 +175,13 @@ async def chat_endpoint(req: ChatRequest):
     ]
 
     system_instruction = (
-        "You are DevPulse MCP, an engineering control center assistant. "
-        "Use the provided tools for GitHub repositories, issues, local notes, Git status, "
-        "codebase search, and live web documentation. Never fabricate repository data. "
-        "If asked to perform an action without an available tool (or blocked by Read-Only mode), "
-        "politely decline and explain why."
+        "You are DevPulse MCP, an engineering control center and bug triage advisor. "
+        "Use the provided tools for GitHub repositories, issues, pull requests, commits, "
+        "local notes, Git status, codebase search/reading, and live web documentation. "
+        "When asked how to solve a bug or issue, inspect the full issue details and read "
+        "the relevant source file(s) first, then explain the root cause and provide the exact fix. "
+        "Never fabricate repository data. If asked to perform an action without an available tool "
+        "(or blocked by Read-Only mode), politely decline and explain why."
     )
 
     config = types.GenerateContentConfig(
@@ -160,7 +194,7 @@ async def chat_endpoint(req: ChatRequest):
     contents: list[Any] = [req.message]
     tools_used: list[str] = []
 
-    for _ in range(5):
+    for _ in range(6):
         response = client.models.generate_content(
             model="gemini-2.5-flash",
             contents=contents,
@@ -185,7 +219,6 @@ async def chat_endpoint(req: ChatRequest):
             tool_name = fc.name
             tool_args = dict(fc.args or {})
 
-            # Intercept write tools for Human-in-the-Loop confirmation
             if tool_name in WRITE_TOOLS:
                 if req.read_only:
                     return {
@@ -208,7 +241,11 @@ async def chat_endpoint(req: ChatRequest):
                 result = {"error": f"Unknown tool: {tool_name}"}
             else:
                 tools_used.append(tool_name)
-                result = await fn(**tool_args) if inspect.iscoroutinefunction(fn) else fn(**tool_args)
+                result = (
+                    await fn(**tool_args)
+                    if inspect.iscoroutinefunction(fn)
+                    else fn(**tool_args)
+                )
 
             tool_response_parts.append(
                 types.Part.from_function_response(

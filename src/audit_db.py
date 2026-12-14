@@ -1,107 +1,196 @@
+import asyncio
+import functools
+import inspect
+import os
+from pathlib import Path
 import sqlite3
 import time
-from functools import wraps
-from pathlib import Path
+from typing import Any
 
-DB_PATH = Path(__file__).resolve().parent.parent / "audit.db"
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:  # Fallback if psycopg is not installed yet
+    psycopg = None
+    dict_row = None
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SQLITE_PATH = PROJECT_ROOT / "audit.db"
+
+
+def _get_database_url() -> str:
+    url = os.getenv("DATABASE_URL", "").strip()
+    # Normalize postgres:// to postgresql:// for psycopg3 compatibility
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    return url
+
+
+def _is_postgres() -> bool:
+    return bool(_get_database_url()) and psycopg is not None
+
+
+def _pg_connect():
+    return psycopg.connect(_get_database_url(), row_factory=dict_row)
+
+
+def _sqlite_connect():
+    conn = sqlite3.connect(SQLITE_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def init_db() -> None:
-    """Create the audit_logs table if it does not exist."""
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS audit_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                tool_name TEXT NOT NULL,
-                status TEXT NOT NULL,
-                latency_ms REAL NOT NULL,
-                details TEXT
+    """Create the tool_telemetry table in PostgreSQL (if DATABASE_URL set) or SQLite."""
+    if _is_postgres():
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS tool_telemetry (
+                        id SERIAL PRIMARY KEY,
+                        tool_name TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        latency_ms DOUBLE PRECISION NOT NULL,
+                        error_message TEXT,
+                        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            conn.commit()
+    else:
+        with _sqlite_connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tool_telemetry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tool_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    latency_ms REAL NOT NULL,
+                    error_message TEXT,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )
+                """
             )
-            """
-        )
+            conn.commit()
 
 
-def log_execution(tool_name: str, status: str, latency_ms: float, details: str = "") -> None:
-    """Insert a single tool execution record into SQLite."""
+def record_tool_execution(
+    tool_name: str, status: str, latency_ms: float, error_message: str | None = None
+) -> None:
+    """Persist a single MCP tool execution record."""
+    try:
+        init_db()
+        if _is_postgres():
+            with _pg_connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO tool_telemetry (tool_name, status, latency_ms, error_message)
+                        VALUES (%s, %s, %s, %s)
+                        """,
+                        (tool_name, status, round(latency_ms, 2), error_message),
+                    )
+                conn.commit()
+        else:
+            with _sqlite_connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO tool_telemetry (tool_name, status, latency_ms, error_message)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (tool_name, status, round(latency_ms, 2), error_message),
+                )
+                conn.commit()
+    except Exception:
+        # Telemetry should never crash primary tool execution
+        pass
+
+
+def get_telemetry_logs(limit: int = 100) -> list[dict[str, Any]]:
+    """Fetch recent raw telemetry records for CSV export or detailed inspection."""
     init_db()
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "INSERT INTO audit_logs (timestamp, tool_name, status, latency_ms, details) VALUES (datetime('now'), ?, ?, ?, ?)",
-            (tool_name, status, round(latency_ms, 2), details[:200]),
-        )
+    safe_limit = max(1, min(limit, 1000))
+    if _is_postgres():
+        with _pg_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, tool_name, status, latency_ms, error_message,
+                           created_at::text AS created_at
+                    FROM tool_telemetry
+                    ORDER BY id DESC
+                    LIMIT %s
+                    """,
+                    (safe_limit,),
+                )
+                return list(cur.fetchall())
+    else:
+        with _sqlite_connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, tool_name, status, latency_ms, error_message, created_at
+                FROM tool_telemetry
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
 
-def track_tool(func):
-    """Decorator that automatically measures execution time and logs outcomes."""
-    @wraps(func)
-    async def wrapper(*args, **kwargs):
+def get_telemetry_summary() -> dict[str, Any]:
+    """Return aggregated metrics and recent execution logs for the Live Telemetry tab."""
+    logs = get_telemetry_logs(limit=50)
+    total = len(logs)
+    success_count = sum(1 for row in logs if row["status"] == "SUCCESS")
+    avg_latency = (
+        round(sum(float(row["latency_ms"]) for row in logs) / total, 2)
+        if total
+        else 0.0
+    )
+    return {
+        "storage_backend": "PostgreSQL (Cloud Persistent)" if _is_postgres() else "SQLite (Local Fallback)",
+        "recent_sample_count": total,
+        "success_count": success_count,
+        "failure_count": total - success_count,
+        "avg_latency_ms": avg_latency,
+        "recent_logs": logs[:25],
+    }
+
+
+def track_tool(fn):
+    """Decorator that records execution status and latency in milliseconds for sync/async MCP tools."""
+    tool_name = fn.__name__
+
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def async_wrapper(*args, **kwargs):
+            start = time.perf_counter()
+            try:
+                result = await fn(*args, **kwargs)
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+                record_tool_execution(tool_name, "SUCCESS", elapsed_ms)
+                return result
+            except Exception as exc:
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+                record_tool_execution(tool_name, "ERROR", elapsed_ms, str(exc))
+                raise
+
+        return async_wrapper
+
+    @functools.wraps(fn)
+    def sync_wrapper(*args, **kwargs):
         start = time.perf_counter()
         try:
-            result = await func(*args, **kwargs)
-            elapsed_ms = (time.perf_counter() - start) * 1000
-            status = "error" if isinstance(result, str) and result.startswith("Tool Error:") else "success"
-            log_execution(func.__name__, status, elapsed_ms, str(result))
+            result = fn(*args, **kwargs)
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            record_tool_execution(tool_name, "SUCCESS", elapsed_ms)
             return result
         except Exception as exc:
-            elapsed_ms = (time.perf_counter() - start) * 1000
-            log_execution(func.__name__, "exception", elapsed_ms, str(exc))
-            return f"Tool Error: Unexpected failure in {func.__name__}: {str(exc)}"
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            record_tool_execution(tool_name, "ERROR", elapsed_ms, str(exc))
+            raise
 
-    return wrapper
-
-
-def fetch_health_stats() -> dict:
-    """Aggregate total calls, success rate, and average latency from SQLite."""
-    init_db()
-    with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute(
-            """
-            SELECT
-                COUNT(*) AS total,
-                SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS successes,
-                AVG(latency_ms) AS avg_latency
-            FROM audit_logs
-            """
-        ).fetchone()
-
-    total = row[0] or 0
-    successes = row[1] or 0
-    avg_latency = round(row[2] or 0.0, 2)
-    success_rate = round((successes / total) * 100, 1) if total > 0 else 100.0
-    return {
-        "total_calls": total,
-        "successful_calls": successes,
-        "success_rate_pct": success_rate,
-        "avg_latency_ms": avg_latency,
-    }
-def fetch_recent_logs(limit: int = 15) -> list[dict]:
-    """Return the most recent tool executions for the web dashboard table."""
-    init_db()
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT id, timestamp, tool_name, status, latency_ms, details FROM audit_logs ORDER BY id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def fetch_tool_breakdown() -> list[dict]:
-    """Return call count and average latency grouped by tool name (for bar charts)."""
-    init_db()
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            """
-            SELECT
-                tool_name,
-                COUNT(*) AS calls,
-                ROUND(AVG(latency_ms), 2) AS avg_latency_ms
-            FROM audit_logs
-            GROUP BY tool_name
-            ORDER BY calls DESC
-            """
-        ).fetchall()
-    return [dict(r) for r in rows]
+    return sync_wrapper
