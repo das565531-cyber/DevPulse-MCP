@@ -196,7 +196,7 @@ async def chat_endpoint(req: ChatRequest):
 
     for _ in range(6):
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=contents,
             config=config,
         )
