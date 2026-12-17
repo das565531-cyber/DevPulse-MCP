@@ -28,6 +28,8 @@ from src.server import (
     github_list_issues,
     github_list_prs,
     github_list_repos,
+    github_list_workflow_runs,
+    github_read_file,
     github_recent_commits,
     notes_list_files,
     notes_read_file,
@@ -37,7 +39,7 @@ from src.server import (
 
 load_dotenv()
 
-app = FastAPI(title="DevPulse MCP Control Center", version="4.0.0")
+app = FastAPI(title="DevPulse MCP Control Center", version="5.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -68,6 +70,8 @@ ALL_TOOLS = {
     "github_list_prs": github_list_prs,
     "github_recent_commits": github_recent_commits,
     "github_comment_pr": github_comment_pr,
+    "github_read_file": github_read_file,
+    "github_list_workflow_runs": github_list_workflow_runs,
     "notes_list_files": notes_list_files,
     "notes_read_file": notes_read_file,
     "notes_write_file": notes_write_file,
@@ -86,6 +90,7 @@ WRITE_TOOLS = {
 
 class ChatRequest(BaseModel):
     message: str
+    history: list[dict[str, Any]] = []
     read_only: bool = False
 
 
@@ -177,9 +182,14 @@ async def chat_endpoint(req: ChatRequest):
     system_instruction = (
         "You are DevPulse MCP, an engineering control center and bug triage advisor. "
         "Use the provided tools for GitHub repositories, issues, pull requests, commits, "
-        "local notes, Git status, codebase search/reading, and live web documentation. "
+        "remote file reading, GitHub Actions CI/CD workflow runs, local notes, Git status, "
+        "codebase search/reading, and live web documentation. "
         "When asked how to solve a bug or issue, inspect the full issue details and read "
         "the relevant source file(s) first, then explain the root cause and provide the exact fix. "
+        "If the user's request is ambiguous (for example, 'show me the code' or 'read the file' "
+        "without naming a specific file or repo, and it is not clear from recent history), "
+        "do NOT guess by calling multiple search tools—ask one short clarifying question instead. "
+        "Never repeat the same read tool call more than once per turn. "
         "Never fabricate repository data. If asked to perform an action without an available tool "
         "(or blocked by Read-Only mode), politely decline and explain why."
     )
@@ -191,7 +201,14 @@ async def chat_endpoint(req: ChatRequest):
         temperature=0.2,
     )
 
-    contents: list[Any] = [req.message]
+    contents: list[Any] = []
+    for item in req.history[-8:]:
+        role = "model" if item.get("role") == "assistant" else "user"
+        text = str(item.get("text") or item.get("content") or "").strip()
+        if text:
+            contents.append(types.Content(role=role, parts=[types.Part.from_text(text=text)]))
+    contents.append(req.message)
+
     tools_used: list[str] = []
 
     for _ in range(6):

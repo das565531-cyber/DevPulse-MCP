@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import os
 from pathlib import Path
 import subprocess
@@ -21,6 +22,7 @@ NOTES_DIR = PROJECT_ROOT / "workspace_notes"
 NOTES_DIR.mkdir(parents=True, exist_ok=True)
 
 BLOCKED_READ_PARTS = {".git", ".env", "venv", ".venv", "node_modules", "__pycache__"}
+BLOCKED_REMOTE_NAMES = (".env", ".pem", ".key", "id_rsa")
 
 
 def _safe_note_path(filename: str) -> Path:
@@ -67,7 +69,7 @@ def _resolve_repo_full_name(repo: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. GitHub Tools (8 Tools: 6 Read, 2 Guarded Write)
+# 1. GitHub Tools (10 Tools: 8 Read, 2 Guarded Write)
 # ---------------------------------------------------------------------------
 
 
@@ -271,6 +273,95 @@ async def github_comment_pr(
         "pr_number": pr_number,
         "comment_url": created.get("html_url"),
     }
+
+
+@mcp.tool()
+@track_tool
+async def github_read_file(
+    repo: str, file_path: str, ref: str = "", max_lines: int = 500
+) -> dict[str, Any]:
+    """Read a source file or list a directory inside any remote GitHub repository."""
+    full_repo = _resolve_repo_full_name(repo)
+    clean_path = file_path.strip().lstrip("/")
+
+    if ".." in clean_path or any(name in clean_path.lower() for name in BLOCKED_REMOTE_NAMES):
+        return {"error": f"Access to '{clean_path}' is blocked for security."}
+
+    params = {"ref": ref.strip()} if ref.strip() else None
+    try:
+        data = await github_client.get(
+            f"/repos/{full_repo}/contents/{clean_path}",
+            params=params,
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            return {"error": f"File or folder '{clean_path}' not found in {full_repo}."}
+        return {"error": f"GitHub API returned HTTP {exc.response.status_code}."}
+
+    if isinstance(data, list):
+        return {
+            "type": "directory",
+            "repo": full_repo,
+            "path": clean_path,
+            "entries": [
+                {"name": item["name"], "type": item["type"], "path": item["path"]}
+                for item in data
+            ],
+        }
+
+    if data.get("encoding") != "base64" or not data.get("content"):
+        return {
+            "error": "File is binary or too large to display inline.",
+            "html_url": data.get("html_url"),
+        }
+
+    raw_bytes = base64.b64decode(data["content"])
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    capped = lines[: max(1, min(max_lines, 500))]
+
+    return {
+        "type": "file",
+        "repo": full_repo,
+        "path": data.get("path", clean_path),
+        "size": data.get("size"),
+        "html_url": data.get("html_url"),
+        "total_lines": len(lines),
+        "truncated": len(lines) > len(capped),
+        "content": "\n".join(capped),
+    }
+
+
+@mcp.tool()
+@track_tool
+async def github_list_workflow_runs(repo: str, limit: int = 5) -> dict[str, Any]:
+    """Check recent GitHub Actions CI/CD workflow runs for a repository."""
+    full_repo = _resolve_repo_full_name(repo)
+    safe_limit = max(1, min(limit, 20))
+    try:
+        data = await github_client.get(
+            f"/repos/{full_repo}/actions/runs",
+            params={"per_page": safe_limit},
+        )
+    except httpx.HTTPStatusError as exc:
+        return {"error": f"Could not fetch workflow runs (HTTP {exc.response.status_code})."}
+
+    runs = data.get("workflow_runs", [])
+    summary = [
+        {
+            "name": run.get("name"),
+            "branch": run.get("head_branch"),
+            "status": run.get("status"),
+            "conclusion": run.get("conclusion") or "in_progress",
+            "commit_msg": (run.get("head_commit") or {}).get("message", "").splitlines()[0]
+            if (run.get("head_commit") or {}).get("message")
+            else "",
+            "created_at": run.get("created_at"),
+            "url": run.get("html_url"),
+        }
+        for run in runs
+    ]
+    return {"repo": full_repo, "runs": summary}
 
 
 # ---------------------------------------------------------------------------
